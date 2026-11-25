@@ -33,11 +33,22 @@ _ASPECT_FLAG_RE = re.compile(
 )
 _IMG_TAG_PREFIX_RE = re.compile(r"\[(?:IMG|IMAGE)\s*:", re.IGNORECASE)
 
+# Non-visual nouns that should NOT trigger natural-language image generation after "сгенерируй"
+_NON_IMAGE_NOUN_AHEAD = (
+    r"(?!\s*(?:текст|код\b|скрипт|ответ|парол|ключ|токен|список|таблиц|отч[её]т|звіт|"
+    r"документ|файл|пдф|pdf|docx|xlsx|pptx|json|sql|иде[юи]|план\b|вопрос|шутк|анекдот|"
+    r"истори|вірш|стих|песн|пісн|голос|аудио|резюме|сводк|дайджест))"
+)
+
 # Gates [IMG:{...}] prompt instructions in regular chat turns (RU / UK / EN)
 IMAGE_INTENT_RE = re.compile(
     r"(?:"
     r"нарису[йюе]|нарисовать|порису[йю]|перерису[йю]|дорису[йю]"
     r"|намалю[йює]|намалювати|перемалю[йю]|домалю[йю]"
+    r"|прифотошоп\w*|фотошопн\w*"
+    r"|(?:с?генерир\w*|згенер\w*|изобраз\w*|зобраз\w*|визуализир\w*|візуаліз\w*)\s+"
+    + _NON_IMAGE_NOUN_AHEAD
+    + r"(?:мне\s+|мені\s+|нам\s+)?[A-Za-zА-Яа-яЁёІіЇїЄєҐґ0-9«\"']"
     r"|(?:с?генерир\w*|созда\w*|сдела\w*|покаж\w*)\s+(?:мне\s+|нам\s+)?"
     r"(?:картинк|изображен|арт\b|фото|рисун|иллюстрац|мем\b|логотип|аватар|постер|обложк|обои)"
     r"|(?:згенер\w*|створ\w*|зроб\w*)\s+(?:мені\s+|нам\s+)?"
@@ -48,6 +59,34 @@ IMAGE_INTENT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+# Additional img2img transformation cues when the turn already carries an attached or replied-to photo
+PHOTO_TRANSFORM_INTENT_RE = re.compile(
+    r"(?:"
+    r"(?:сдела\w*|зроб\w*)\s+(?:из\s+|з\s+|его\b|её\b|ее\b|меня\b|нас\b|тут\b|на\s+фото|в\s+стил)"
+    r"|(?:преврат\w*|перетвор\w*|переоден\w*|переодяг\w*|оден\w*\s+в\b|придела\w*|пририс\w*|дорис\w*)"
+    r"|(?:добав\w*|додай\w*)\s+(?:ему\b|ей\b|їй\b|йому\b|сюда\b|на\s+фото|на\s+голову|шапочк|очки|бород|фон|корону|шлем)"
+    r"|(?:замен\w*|поменя\w*|змін\w*|убер\w*|прибер\w*)\s+(?:фон|одежд|обстановк|лиц)"
+    r"|(?:отредактир\w*|відредаг\w*|стилізу\w*|стилизу\w*)"
+    r"|\b(?:turn\s+(?:him|her|this|me|them)\s+into|make\s+(?:him|her|this|me)\s+look|edit\s+this|photoshop)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def has_image_generation_intent(
+    text: Optional[str],
+    *,
+    has_reference_image: bool = False,
+) -> bool:
+    """Return True if text requests image generation, or photo transformation when an image is attached."""
+    if not text:
+        return False
+    if IMAGE_INTENT_RE.search(text):
+        return True
+    if has_reference_image and PHOTO_TRANSFORM_INTENT_RE.search(text):
+        return True
+    return False
 
 _TELEGRAM_PHOTO_MAX_DIMENSION_SUM = 10_000
 _TELEGRAM_PHOTO_MAX_ASPECT_RATIO = 20.0

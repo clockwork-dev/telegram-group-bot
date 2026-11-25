@@ -31,6 +31,8 @@ class IncomingMessage:
     is_private: bool = False
     sender_is_bot: bool = False
     sender_username: Optional[str] = None
+    forward_from_name: Optional[str] = None
+    forward_from_id: Optional[int] = None
 
 
 def extract_sender_name(event: Any, sender_id: int) -> str:
@@ -170,8 +172,33 @@ def parse_incoming_message_sync(
     if entities is None and hasattr(event, "message"):
         entities = getattr(event.message, "entities", None)
 
+    forward_from_name = getattr(event, "forward_from_name", None)
+    if not isinstance(forward_from_name, str) or not forward_from_name.strip():
+        fwd_hdr = getattr(event, "fwd_from", None)
+        raw_fn = getattr(fwd_hdr, "from_name", None) if fwd_hdr is not None else None
+        forward_from_name = raw_fn.strip() if isinstance(raw_fn, str) and raw_fn.strip() else None
+    raw_fwd_id = getattr(event, "forward_from_id", None)
+    forward_from_id = (
+        raw_fwd_id if isinstance(raw_fwd_id, int) and not isinstance(raw_fwd_id, bool) else None
+    )
+    bot_names_lower = {n.strip().lower().lstrip("@") for n in (bot_names or []) if n and n.strip()}
+    if bot_username:
+        bot_names_lower.add(bot_username.strip().lower().lstrip("@"))
+    is_self_forward = bool(
+        (bot_id and forward_from_id is not None and int(forward_from_id) == int(bot_id))
+        or (
+            forward_from_name
+            and forward_from_name.strip().lower().lstrip("@") in bot_names_lower
+        )
+    )
+    if is_self_forward:
+        try:
+            setattr(event, "_is_self_forward", True)
+        except Exception:
+            pass
+
     heuristics = ReplyHeuristics()
-    is_mention = heuristics.is_mention(
+    is_mention = False if is_self_forward else heuristics.is_mention(
         text=text,
         bot_names=bot_names or [],
         bot_username=bot_username,
@@ -206,6 +233,8 @@ def parse_incoming_message_sync(
         is_private=is_private,
         sender_is_bot=sender_is_bot,
         sender_username=sender_username,
+        forward_from_name=forward_from_name,
+        forward_from_id=forward_from_id,
     )
 
 

@@ -222,6 +222,13 @@ class BotAPIMessageEvent:
         self.raw_text: str = msg_dict.get("text") or msg_dict.get("caption") or ""
         self.text: str = self.raw_text
 
+        self.forward_from_name: Optional[str] = None
+        self.forward_from_id: Optional[int] = None
+        self._extract_forward_info(msg_dict)
+        self._is_self_forward: bool = bool(
+            bot_id and self.forward_from_id is not None and self.forward_from_id == bot_id
+        )
+
         reply_msg = msg_dict.get("reply_to_message") if _parse_reply else None
         self.is_reply: bool = isinstance(reply_msg, dict)
         self.reply_to_msg_id: Optional[int] = (
@@ -276,6 +283,43 @@ class BotAPIMessageEvent:
             reply_ev = BotAPIMessageEvent(reply_msg, bot_id=bot_id, _parse_reply=False)
             if reply_ev.media:
                 self.reply_to_media_event = reply_ev
+
+    def _extract_forward_info(self, msg_dict: Dict[str, Any]) -> None:
+        fwd_origin = msg_dict.get("forward_origin")
+        if isinstance(fwd_origin, dict):
+            origin_type = str(fwd_origin.get("type") or "").strip().lower()
+            if origin_type == "user" and isinstance(fwd_origin.get("sender_user"), dict):
+                su = fwd_origin["sender_user"]
+                if "id" in su:
+                    self.forward_from_id = int(su["id"])
+                f_full = f"{su.get('first_name') or ''} {su.get('last_name') or ''}".strip()
+                f_uname = (su.get("username") or "").strip()
+                self.forward_from_name = f_full or (f"@{f_uname}" if f_uname else None)
+            elif origin_type == "hidden_user":
+                self.forward_from_name = (fwd_origin.get("sender_user_name") or "").strip() or None
+            elif origin_type in ("chat", "channel"):
+                chat_obj = fwd_origin.get("sender_chat") or fwd_origin.get("chat")
+                if isinstance(chat_obj, dict):
+                    if "id" in chat_obj:
+                        self.forward_from_id = int(chat_obj["id"])
+                    c_title = (chat_obj.get("title") or "").strip()
+                    c_uname = (chat_obj.get("username") or "").strip()
+                    self.forward_from_name = c_title or (f"@{c_uname}" if c_uname else None)
+        if self.forward_from_name is None and self.forward_from_id is None:
+            if isinstance(msg_dict.get("forward_from"), dict):
+                ff = msg_dict["forward_from"]
+                if "id" in ff:
+                    self.forward_from_id = int(ff["id"])
+                f_full = f"{ff.get('first_name') or ''} {ff.get('last_name') or ''}".strip()
+                f_uname = (ff.get("username") or "").strip()
+                self.forward_from_name = f_full or (f"@{f_uname}" if f_uname else None)
+            elif msg_dict.get("forward_sender_name"):
+                self.forward_from_name = str(msg_dict["forward_sender_name"]).strip() or None
+            elif isinstance(msg_dict.get("forward_from_chat"), dict):
+                fc = msg_dict["forward_from_chat"]
+                if "id" in fc:
+                    self.forward_from_id = int(fc["id"])
+                self.forward_from_name = (fc.get("title") or "").strip() or None
 
     def _extract_media_info(self, msg_dict: Dict[str, Any]) -> None:
         if "photo" in msg_dict and isinstance(msg_dict["photo"], list) and msg_dict["photo"]:
@@ -448,6 +492,7 @@ class TelegramBotAPIClient:
         backlog_Callback: Optional[Callable[[IncomingMessage], Awaitable[None]]] = None,
         backlog_callback: Optional[Callable[[IncomingMessage], Awaitable[None]]] = None,
         sanitizer: Optional["SecretSanitizer"] = None,
+        cross_bot_banter_enabled: bool = False,
     ) -> None:
         self.bot_token = bot_token.strip()
         if not self.bot_token:
@@ -478,6 +523,7 @@ class TelegramBotAPIClient:
         )
         self._ignored_sender_ids_set = set(self.ignored_sender_ids)
         self.bot_names: List[str] = list(bot_names) if bot_names is not None else []
+        self.cross_bot_banter_enabled: bool = bool(cross_bot_banter_enabled)
         self.typing_cpm = typing_cpm
         self.typing_min_seconds = typing_min_seconds
         self.typing_max_seconds = typing_max_seconds
@@ -502,6 +548,7 @@ class TelegramBotAPIClient:
         ignored_sender_usernames: Optional[List[str]] = None,
         ignored_sender_ids: Optional[List[int]] = None,
         bot_names: Optional[List[str]] = None,
+        cross_bot_banter_enabled: Optional[bool] = None,
     ) -> None:
         """Synchronize group/DM allowlists, ignored usernames/IDs, and bot aliases."""
         if allowed_chat_ids is not None:
@@ -523,6 +570,8 @@ class TelegramBotAPIClient:
             if self.bot_first_name and self.bot_first_name not in updated_names:
                 updated_names.append(self.bot_first_name)
             self.bot_names = updated_names
+        if cross_bot_banter_enabled is not None:
+            self.cross_bot_banter_enabled = bool(cross_bot_banter_enabled)
 
     def _redact_secrets(self, value: Any) -> str:
         text = "" if value is None else str(value)
@@ -758,15 +807,24 @@ class TelegramBotAPIClient:
     ) -> None:
         self.dispatcher.register(handler)
 
-    def _convert_msg_dict(self, msg_dict: Dict[str, Any]) -> Optional[IncomingMessage]:
+    def _convert_msg_dict(
+        self,
+        msg_dict: Dict[str, Any],
+        *,
+        allow_sibling_bot: bool = False,
+    ) -> Optional[IncomingMessage]:
         ev = BotAPIMessageEvent(msg_dict, bot_id=self.bot_id)
-        if ev.sender_is_bot:
-            return None
-        if ev.sender_id in self._ignored_sender_ids_set:
-            return None
-        if ev.sender_username and ev.sender_username.lower().lstrip("@") in self._ignored_sender_usernames_set:
-            return None
         if ev.out or ev.sender_id == self.bot_id:
+            return None
+
+        clean_uname = ev.sender_username.lower().lstrip("@") if ev.sender_username else ""
+        is_configured_sibling = (ev.sender_id in self._ignored_sender_ids_set) or bool(
+            clean_uname and clean_uname in self._ignored_sender_usernames_set
+        )
+        is_blocked_bot_or_ignored = ev.sender_is_bot or is_configured_sibling
+        if is_blocked_bot_or_ignored and not (
+            allow_sibling_bot and is_configured_sibling and not ev.is_private
+        ):
             return None
 
         if ev.is_private:
@@ -784,13 +842,31 @@ class TelegramBotAPIClient:
             elif self._allowed_dm_user_ids_set:
                 return None
 
-        is_mention = self._heuristics.is_mention(
+        if not ev._is_self_forward and ev.forward_from_name:
+            fwd_clean = ev.forward_from_name.strip().lstrip("@").lower()
+            self_names_lower = {
+                n.strip().lstrip("@").lower() for n in self.bot_names if n and n.strip()
+            }
+            if self.bot_username:
+                self_names_lower.add(self.bot_username.strip().lstrip("@").lower())
+            if fwd_clean and fwd_clean in self_names_lower:
+                ev._is_self_forward = True
+
+        is_mention = False if ev._is_self_forward else self._heuristics.is_mention(
             text=ev.raw_text,
             bot_names=self.bot_names,
             bot_username=self.bot_username,
             entities=None,
             bot_id=self.bot_id,
         )
+        if is_blocked_bot_or_ignored:
+            if (
+                ev.is_reply_to_bot
+                or (self.bot_id and ev.reply_to_sender_id == self.bot_id)
+                or not is_mention
+            ):
+                return None
+
         return IncomingMessage(
             msg_id=ev.id,
             chat_id=ev.chat_id,
@@ -809,6 +885,8 @@ class TelegramBotAPIClient:
             is_private=ev.is_private,
             sender_is_bot=ev.sender_is_bot,
             sender_username=ev.sender_username,
+            forward_from_name=ev.forward_from_name,
+            forward_from_id=ev.forward_from_id,
         )
 
     async def start(self) -> None:
@@ -877,7 +955,10 @@ class TelegramBotAPIClient:
                     msg_dict = upd.get("message")
                     if not isinstance(msg_dict, dict):
                         continue
-                    incoming = self._convert_msg_dict(msg_dict)
+                    incoming = self._convert_msg_dict(
+                        msg_dict,
+                        allow_sibling_bot=self.cross_bot_banter_enabled,
+                    )
                     if incoming is not None:
                         await self.dispatcher.dispatch(incoming)
             except asyncio.CancelledError:

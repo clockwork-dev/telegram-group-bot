@@ -249,12 +249,21 @@ class ReplyHeuristics:
         allowed_dm_user_ids: Optional[List[int]] = None,
         ignored_sender_usernames: Optional[List[str]] = None,
         ignored_sender_ids: Optional[List[int]] = None,
+        allow_sibling_bot_mention: bool = False,
     ) -> ReplyAction:
         """Evaluate incoming message event and decide on appropriate reply action."""
-        # 1. Anti-loop guard: Drop sender if bot or in ignored usernames/IDs
+        # 1. Self-message suppression first
+        if getattr(event, "out", False):
+            return ReplyAction.IGNORE
+        sender_id = getattr(event, "sender_id", None)
+        if sender_id is not None and bot_id is not None and sender_id == bot_id:
+            return ReplyAction.IGNORE
+
+        # 2. Anti-loop guard: Drop sender if bot or in ignored usernames/IDs,
+        # EXCEPT bounded 1-hop sibling-bot banter when explicitly enabled in a group chat.
         sender = getattr(event, "sender", None)
         raw_sender_is_bot = getattr(event, "sender_is_bot", False)
-        sender_is_bot = (raw_sender_is_bot is True)
+        sender_is_bot = raw_sender_is_bot is True
         if not sender_is_bot and sender is not None:
             sender_is_bot = (
                 getattr(sender, "bot", False) is True
@@ -272,25 +281,63 @@ class ReplyHeuristics:
 
         ignored_usernames_set = {"hermes_kuk7yi6kfm3lcdfa_bot"}
         if ignored_sender_usernames:
-            ignored_usernames_set.update(u.lower().lstrip("@") for u in ignored_sender_usernames)
-
-        if sender_is_bot or (clean_username and clean_username in ignored_usernames_set):
-            return ReplyAction.IGNORE
-
-        # 2. Self-message & ignored-ID loop suppression
-        if getattr(event, "out", False):
-            return ReplyAction.IGNORE
-
-        sender_id = getattr(event, "sender_id", None)
-        if sender_id is not None:
-            if bot_id is not None and sender_id == bot_id:
-                return ReplyAction.IGNORE
-            if ignored_sender_ids:
+            ignored_usernames_set.update(
+                u.lower().lstrip("@") for u in ignored_sender_usernames if u and u.strip()
+            )
+        ignored_ids_set: set[int] = set()
+        if ignored_sender_ids:
+            for uid in ignored_sender_ids:
                 try:
-                    if int(sender_id) in {int(uid) for uid in ignored_sender_ids}:
-                        return ReplyAction.IGNORE
+                    ignored_ids_set.add(int(uid))
                 except (TypeError, ValueError):
                     pass
+
+        is_ignored_id = False
+        if sender_id is not None:
+            try:
+                is_ignored_id = int(sender_id) in ignored_ids_set
+            except (TypeError, ValueError):
+                is_ignored_id = False
+        is_configured_sibling = is_ignored_id or bool(
+            clean_username and clean_username in ignored_usernames_set
+        )
+
+        if sender_is_bot or is_configured_sibling:
+            chat_id_chk = getattr(event, "chat_id", None)
+            in_allowed_group = False
+            if chat_id_chk is not None:
+                try:
+                    cid_val = int(chat_id_chk)
+                    if cid_val < 0:
+                        in_allowed_group = (
+                            not allowed_chat_ids
+                            or cid_val in {int(c) for c in allowed_chat_ids}
+                        )
+                except (TypeError, ValueError):
+                    in_allowed_group = False
+
+            if (
+                allow_sibling_bot_mention
+                and is_configured_sibling
+                and in_allowed_group
+                and not in_quiet_hours
+                and getattr(event, "_is_self_forward", False) is not True
+                # HARD DAG STOP: never reply if the sibling bot is already replying to US!
+                and not self.is_reply_to_bot(event, bot_id)
+            ):
+                sib_text = getattr(event, "raw_text", None) or getattr(event, "text", None) or ""
+                sib_entities = getattr(event, "entities", None)
+                if not sib_entities and hasattr(event, "message"):
+                    sib_entities = getattr(event.message, "entities", None)
+                if self.is_mention(
+                    text=sib_text,
+                    bot_names=bot_names,
+                    bot_username=bot_username,
+                    entities=sib_entities,
+                    bot_id=bot_id,
+                ):
+                    return ReplyAction.MUST_REPLY
+            return ReplyAction.IGNORE
 
         # 3. Strict DM whitelist vs Group whitelist
         chat_id = getattr(event, "chat_id", None)
@@ -362,7 +409,7 @@ class ReplyHeuristics:
         if not entities and hasattr(event, "message"):
             entities = getattr(event.message, "entities", None)
 
-        if self.is_mention(
+        if getattr(event, "_is_self_forward", False) is not True and self.is_mention(
             text=text,
             bot_names=bot_names,
             bot_username=bot_username,

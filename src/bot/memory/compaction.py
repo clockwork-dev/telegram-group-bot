@@ -710,16 +710,23 @@ class CompactionEngine:
                     existing_facts=existing_facts,
                     chat_id=chat_id,
                 )
-                if is_explicit_empty_fact_response(raw_result):
-                    llm_explicit_empty = True
-                else:
-                    facts_to_store.extend(self._parse_extracted_facts(raw_result))
             except Exception as exc:
                 logger.error(
-                    "Error during summarization for chat %s: %s",
+                    "Error during summarization for chat %s: %s; deferring compaction.",
                     chat_id,
                     type(exc).__name__,
                 )
+                return 0
+            if raw_result is None:
+                logger.info(
+                    "Summarizer returned None for chat %s (provider busy/rate-limited); deferring compaction.",
+                    chat_id,
+                )
+                return 0
+            if is_explicit_empty_fact_response(raw_result):
+                llm_explicit_empty = True
+            else:
+                facts_to_store.extend(self._parse_extracted_facts(raw_result))
 
         # 2. Deterministic fallback ONLY when summarize_fn is None or failed/returned unstructured empty string
         if not facts_to_store and not llm_explicit_empty:

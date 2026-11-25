@@ -37,11 +37,11 @@ from bot.core.models import GeneratedImageResult, MediaAttachment, ProviderRespo
 from bot.documents.builder import DocumentBuilder, GeneratedDocument, extract_document_specs
 from bot.evolution.manager import SelfEvolutionManager
 from bot.media.image_gen import (
-    IMAGE_INTENT_RE,
     ImageCommandParseResult,
     ImageGenerationLimiter,
     ImageRateLimitError,
     extract_image_specs,
+    has_image_generation_intent,
     parse_imagine_command,
     should_send_as_document,
 )
@@ -277,6 +277,7 @@ class GroupBotOrchestrator:
                     typing_max_seconds=bot_cfg.behavior.typing_max_seconds,
                     backlog_Callback=self._seed_backlog_message,
                     sanitizer=self.sanitizer,
+                    cross_bot_banter_enabled=bot_cfg.behavior.cross_bot_banter_enabled,
                 )
             else:
                 self.userbot = TelegramUserbot(
@@ -352,6 +353,7 @@ class GroupBotOrchestrator:
         self._compaction_locks: Dict[int, asyncio.Lock] = {}
         self._recent_fact_usage: Dict[int, Dict[int, Tuple[int, float]]] = {}
         self._bot_reply_seq: Dict[int, int] = {}
+        self._last_cross_bot_reply_ts: Dict[int, float] = {}
 
         default_ops_mode = str(
             getattr(bot_cfg.antigravity, "ops_tools_default_mode", "on") or "on"
@@ -477,10 +479,13 @@ class GroupBotOrchestrator:
             }
             try:
                 sig = inspect.signature(self.userbot.sync_access_lists)
-                if "ignored_sender_ids" in sig.parameters or any(
+                has_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
+                )
+                if "ignored_sender_ids" in sig.parameters or has_var_kw:
                     sync_kwargs["ignored_sender_ids"] = bot_cfg.telegram.ignored_sender_ids
+                if "cross_bot_banter_enabled" in sig.parameters or has_var_kw:
+                    sync_kwargs["cross_bot_banter_enabled"] = bot_cfg.behavior.cross_bot_banter_enabled
             except (TypeError, ValueError):
                 pass
             self.userbot.sync_access_lists(**sync_kwargs)
@@ -709,7 +714,7 @@ class GroupBotOrchestrator:
             if is_explicit_empty_fact_response(text):
                 return []
             parsed = self.compaction_engine._parse_extracted_facts(text)
-            return parsed if parsed else None
+            return parsed if parsed else []
         except Exception as exc:
             logger.debug(
                 "Compaction summarization fallback triggered (chat=%s): %s",
@@ -1065,6 +1070,8 @@ class GroupBotOrchestrator:
         media_from_reply: bool = False,
         voice_reply_mode: bool = False,
         ops_tools_enabled: bool = False,
+        has_reference_image: bool = False,
+        is_sibling_bot_turn: bool = False,
     ) -> str:
         """Assemble concise contextual prompt with passive memory, history, and gated tool specs."""
         sections: List[str] = []
@@ -1160,6 +1167,15 @@ class GroupBotOrchestrator:
             author_label = f" ({reply_author})" if reply_author else ""
             msg_block += f"\n[Ответ на сообщение{author_label}: {reply_text[:400]}]"
 
+        fwd_name = getattr(incoming, "forward_from_name", None) or getattr(
+            incoming.raw_event, "forward_from_name", None
+        )
+        if fwd_name:
+            msg_block += (
+                f"\n[Пересланное сообщение (источник: {fwd_name}) — это пересланная цитата, "
+                f"а не прямая речь {incoming.sender_name}]"
+            )
+
         if media_summary:
             if media_from_reply:
                 author_label = f" от {reply_author}" if reply_author else ""
@@ -1199,19 +1215,40 @@ class GroupBotOrchestrator:
             )
         bot_cfg = self.config_mgr.bot
         img_cfg = bot_cfg.image_generation if bot_cfg is not None else None
+        eff_has_ref_image = bool(
+            has_reference_image
+            or (
+                media_summary
+                and any(
+                    tok in media_summary.lower()
+                    for tok in ("фотограф", "изображен", "стикер")
+                )
+            )
+        )
         if (
             img_cfg is not None
             and img_cfg.enabled
             and img_cfg.allow_natural_language_trigger
-            and IMAGE_INTENT_RE.search(raw_for_tools)
+            and has_image_generation_intent(raw_for_tools, has_reference_image=eff_has_ref_image)
         ):
+            ref_note = (
+                " К сообщению приложено фото-референс — оно автоматически передастся генератору как основа (image-to-image), поэтому опиши в prompt нужную трансформацию и детали образа."
+                if eff_has_ref_image
+                else ""
+            )
             guidance += (
-                "\nГЕНЕРАЦИЯ КАРТИНОК: ты УМЕЕШЬ рисовать и отправлять картинки прямо в чат "
-                "(используй ТОЛЬКО если пользователь действительно просит нарисовать/сгенерировать изображение "
-                "и запрос не нарушает запреты). Для генерации добавь в конец ровно один тег "
+                "\nГЕНЕРАЦИЯ КАРТИНОК: ты УМЕЕШЬ рисовать, переделывать фото и отправлять картинки прямо в чат! "
+                "Пользователь просит сгенерировать или переделать изображение — ОБЯЗАТЕЛЬНО добавь в конец ответа ровно один тег "
                 '[IMG:{"prompt":"detailed English or Russian image description","caption":"optional short Russian caption","aspect_ratio":"1:1"}] '
-                "(допустимые aspect_ratio: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9; "
-                "можно добавить короткую живую реплику перед тегом)."
+                "(НЕ ограничивайся текстовым описанием воображаемой сцены без тега [IMG:{...}]! "
+                "Допустимые aspect_ratio: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9; "
+                f"перед тегом можно добавить одну короткую живую реплику).{ref_note}"
+            )
+        if is_sibling_bot_turn:
+            guidance += (
+                f"\nПЕРЕПАЛКА С СОСЕДНИМ БОТОМ: к тебе обратился второй бот чата ({incoming.sender_name}). "
+                "Выдай РОВНО ОДИН короткий, хлёсткий ответный панч в своём характере "
+                "(1 предложение, без встречного вопроса и без затягивания спора)."
             )
         if voice_reply_mode:
             guidance += (
@@ -1386,6 +1423,7 @@ class GroupBotOrchestrator:
         effective_dm_ids = self._effective_dm_user_ids(bot_cfg)
         must_reply_msg: Optional[IncomingMessage] = None
         for msg in messages:
+            allow_sibling = self._can_accept_sibling_bot_banter(msg, bot_cfg, now=now)
             res = self.heuristics.should_reply(
                 event=msg.raw_event if msg.raw_event is not None else msg,
                 bot_id=self.userbot.bot_id,
@@ -1405,6 +1443,7 @@ class GroupBotOrchestrator:
                 active_window_cooldown_seconds=active_cooldown,
                 active_window_probability=active_prob,
                 now=now,
+                allow_sibling_bot_mention=allow_sibling,
             )
             if res == ReplyAction.MUST_REPLY:
                 must_reply_msg = msg
@@ -1441,6 +1480,7 @@ class GroupBotOrchestrator:
                 sender_is_bot = getattr(primary, "sender_is_bot", getattr(raw, "sender_is_bot", False))
                 sender_username = getattr(primary, "sender_username", getattr(raw, "sender_username", None))
                 sender = getattr(raw, "sender", None)
+                _is_self_forward = getattr(raw, "_is_self_forward", False) is True
 
             eval_event = _CoalescedEvent()
 
@@ -1523,6 +1563,76 @@ class GroupBotOrchestrator:
             raw_event=_EventTextProxy(msg.raw_event, enriched_text),
         )
 
+    def _is_sibling_bot_message(self, msg: IncomingMessage, bot_cfg: BotConfig) -> bool:
+        """Return True when msg was authored by a configured sibling bot in ignored_sender_ids/usernames."""
+        raw = msg.raw_event
+        if getattr(raw, "out", False):
+            return False
+        bot_id = getattr(self.userbot, "bot_id", None)
+        sender_id = getattr(raw, "sender_id", msg.sender_id)
+        if bot_id is not None and sender_id == bot_id:
+            return False
+        ignored_ids = {int(uid) for uid in (getattr(bot_cfg.telegram, "ignored_sender_ids", []) or [])}
+        ignored_usernames = {
+            u.lower().lstrip("@")
+            for u in (getattr(bot_cfg.telegram, "ignored_sender_usernames", []) or [])
+            if u and u.strip()
+        }
+        if sender_id is not None and int(sender_id) in ignored_ids:
+            return True
+        sender = getattr(raw, "sender", None)
+        raw_username = (
+            getattr(msg, "sender_username", None)
+            or getattr(raw, "sender_username", None)
+            or (getattr(sender, "username", None) if sender is not None else None)
+            or ""
+        )
+        clean_username = str(raw_username).lower().lstrip("@") if raw_username else ""
+        return bool(clean_username and clean_username in ignored_usernames)
+
+    def _can_accept_sibling_bot_banter(
+        self,
+        msg: IncomingMessage,
+        bot_cfg: BotConfig,
+        now: float,
+    ) -> bool:
+        """Return True ONLY for a bounded 1-step group mention from a configured sibling bot."""
+        if not getattr(bot_cfg.behavior, "cross_bot_banter_enabled", False):
+            return False
+        chat_id_int = int(msg.chat_id)
+        if chat_id_int >= 0:
+            return False
+        allowed_groups = {int(cid) for cid in (getattr(bot_cfg.telegram, "allowed_chat_ids", []) or [])}
+        if allowed_groups and chat_id_int not in allowed_groups:
+            return False
+        if not self._is_sibling_bot_message(msg, bot_cfg):
+            return False
+        if self.proactive_engine.is_in_quiet_hours():
+            return False
+        cooldown = float(getattr(bot_cfg.behavior, "cross_bot_cooldown_seconds", 600.0) or 600.0)
+        last_cross = self._last_cross_bot_reply_ts.get(chat_id_int, 0.0)
+        if (now - last_cross) < cooldown:
+            return False
+        last_bot_ts = float(self.chat_states.get(chat_id_int, {}).get("last_bot_msg_time", 0.0) or 0.0)
+        if last_bot_ts > 0.0 and (now - last_bot_ts) < 10.0:
+            return False
+        ev_obj: Any = msg.raw_event if msg.raw_event is not None else msg
+        bot_id = getattr(self.userbot, "bot_id", 0) or 0
+        if self.heuristics.is_reply_to_bot(ev_obj, bot_id):
+            return False
+        if getattr(ev_obj, "_is_self_forward", False) is True:
+            return False
+        if msg.is_mention:
+            return True
+        txt = msg.text or getattr(ev_obj, "raw_text", None) or getattr(ev_obj, "text", None) or ""
+        return self.heuristics.is_mention(
+            text=txt,
+            bot_names=bot_cfg.behavior.bot_names,
+            bot_username=getattr(self.userbot, "bot_username", None),
+            entities=getattr(ev_obj, "entities", None),
+            bot_id=bot_id,
+        )
+
     def _is_batch_permitted(self, messages: List[IncomingMessage], bot_cfg: BotConfig) -> bool:
         """Return True if chat is whitelisted and batch contains at least one non-bot message."""
         allowed_chats = bot_cfg.telegram.allowed_chat_ids
@@ -1538,6 +1648,7 @@ class GroupBotOrchestrator:
                 u.lower().lstrip("@") for u in bot_cfg.telegram.ignored_sender_usernames
             )
 
+        now_check = time.time()
         for m in messages:
             raw = m.raw_event
             if getattr(raw, "out", False):
@@ -1546,6 +1657,8 @@ class GroupBotOrchestrator:
             if bot_id is not None and sender_id == bot_id:
                 continue
             if sender_id is not None and int(sender_id) in ignored_ids:
+                if self._can_accept_sibling_bot_banter(m, bot_cfg, now=now_check):
+                    return True
                 continue
 
             # Anti-loop check on sender
@@ -1569,6 +1682,8 @@ class GroupBotOrchestrator:
             )
             clean_username = str(raw_username).lower().lstrip("@") if raw_username else ""
             if sender_is_bot or (clean_username and clean_username in ignored_usernames):
+                if self._can_accept_sibling_bot_banter(m, bot_cfg, now=now_check):
+                    return True
                 continue
 
             # Whitelist verification (strictly separate negative groups vs private DMs):
@@ -2835,7 +2950,16 @@ class GroupBotOrchestrator:
             primary=primary,
             messages=messages,
         )
-        early_role = "dm_admin" if is_admin_dm_early else "group"
+        admin_ops_on_demand = bool(getattr(bot_cfg.antigravity, "admin_dm_ops_on_demand", False))
+        early_role = (
+            "group"
+            if (
+                is_admin_dm_early
+                and admin_ops_on_demand
+                and not self._needs_ops_tools(combined_text, media_text=raw_media_text or media_text)
+            )
+            else ("dm_admin" if is_admin_dm_early else "group")
+        )
         if self._is_provider_rate_limited(role=early_role):
             logger.info("Skipping LLM reply for chat %s while provider is rate-limited.", chat_id)
             return None
@@ -2915,15 +3039,21 @@ class GroupBotOrchestrator:
         )
 
         is_admin_dm = is_admin_dm_early
-        tool_profile, ops_mode, ops_cwd = self._resolve_turn_tool_profile(
-            chat_id=chat_id,
-            bot_cfg=bot_cfg,
-            primary=primary,
-            messages=messages,
+        is_sibling_bot_turn = self._is_sibling_bot_message(primary, bot_cfg) or any(
+            self._is_sibling_bot_message(m, bot_cfg) for m in messages
         )
-        # Ops is *permitted* here; for non-admin-DM turns only escalate to the expensive tool
-        # profile when the message or attachment/STT text looks like an action/tool request.
-        # Admin private DMs retain ops whenever ops_tools_mode permits it (not "off").
+        if is_sibling_bot_turn:
+            self._last_cross_bot_reply_ts[int(chat_id)] = now
+            tool_profile, ops_mode, ops_cwd = "chat", None, None
+        else:
+            tool_profile, ops_mode, ops_cwd = self._resolve_turn_tool_profile(
+                chat_id=chat_id,
+                bot_cfg=bot_cfg,
+                primary=primary,
+                messages=messages,
+            )
+        # Ops is *permitted* here; for non-admin-DM turns (and admin DMs when admin_dm_ops_on_demand=True)
+        # only escalate to the expensive tool profile when the message/attachment requests an action/tool.
         attachment_text = (
             "\n".join(
                 dict.fromkeys(
@@ -2936,11 +3066,16 @@ class GroupBotOrchestrator:
         )
         if (
             tool_profile != "chat"
-            and not is_admin_dm
+            and (not is_admin_dm or admin_ops_on_demand)
             and not self._needs_ops_tools(combined_text, media_text=attachment_text)
         ):
             tool_profile, ops_mode, ops_cwd = "chat", None, None
 
+        has_ref_img = any(
+            (att.mime_type or "").lower().startswith("image/")
+            and ((att.file_path is not None and att.file_path.exists()) or bool(att.data))
+            for att in attachments
+        )
         prompt = self.build_context_prompt(
             incoming=primary,
             recent_history=recent_history,
@@ -2953,6 +3088,8 @@ class GroupBotOrchestrator:
             media_from_reply=is_reply_media,
             voice_reply_mode=wants_voice_reply,
             ops_tools_enabled=(tool_profile != "chat"),
+            has_reference_image=has_ref_img,
+            is_sibling_bot_turn=is_sibling_bot_turn,
         )
 
         # Immediately signal typing status while LLM generates the response
@@ -2966,6 +3103,11 @@ class GroupBotOrchestrator:
             pre_typed = True
 
         usage_role = "dm_admin" if is_admin_dm else "group"
+        model_selection_role = (
+            "group"
+            if (is_admin_dm and admin_ops_on_demand and tool_profile == "chat")
+            else usage_role
+        )
         # Keep the system prompt a byte-stable prefix (Prompt Caching). Dynamic quota state is
         # appended to the END of the per-turn prompt, and only when actionable.
         effective_system_prompt = self.config_mgr.system_prompt or ""
@@ -2979,7 +3121,7 @@ class GroupBotOrchestrator:
         tried_models: set[str] = set()
 
         for _attempt in range(max_fallback_tries):
-            chosen_model, chosen_effort = self.quota_manager.select_model(usage_role)
+            chosen_model, chosen_effort = self.quota_manager.select_model(model_selection_role)
             if chosen_model in tried_models and len(tried_models) >= 1:
                 break
             tried_models.add(chosen_model)
@@ -3047,7 +3189,7 @@ class GroupBotOrchestrator:
                         bucket_wide=False,
                         reason=str(exc),
                     )
-                    next_model, _ = self.quota_manager.select_model(usage_role)
+                    next_model, _ = self.quota_manager.select_model(model_selection_role)
                     if next_model not in tried_models:
                         logger.warning(
                             "Model %s failed (%s); falling back to %s",
@@ -3085,6 +3227,9 @@ class GroupBotOrchestrator:
 
         doc_specs, text_without_docs = extract_document_specs(raw_reply_text)
         text_without_imgs, image_specs = extract_image_specs(text_without_docs, max_specs=1)
+        if is_sibling_bot_turn:
+            image_specs = []
+            doc_specs = []
         text_without_skip = self._SKIP_TAG_RE.sub("", text_without_imgs).strip()
         reaction_emoji, reply_text = self.extract_reaction_tag(text_without_skip)
 

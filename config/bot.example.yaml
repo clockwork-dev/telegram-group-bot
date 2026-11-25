@@ -22,6 +22,8 @@ behavior:
   typing_min_seconds: 1.5
   typing_max_seconds: 8.0
   reactions_enabled: true
+  cross_bot_banter_enabled: false
+  cross_bot_cooldown_seconds: 600.0
   spontaneous_replies:
     enabled: true
     min_interval_seconds: 300
@@ -173,6 +175,7 @@ antigravity:
   ops_cwd: null # explicit override of the ops working directory (e.g. a repo checkout); null = use ops_workspace_dir
   ops_workspace_dir: "data/ops_workspace" # lightweight auto-created ops sandbox WITHOUT AGENTS.md (keeps ops prompts small)
   ops_tools_default_mode: "on" # "on" (all allowed chats), "admin" (admin DMs only), "off" (chat-only safe mode)
+  admin_dm_ops_on_demand: false # when true, casual admin DM turns stay on fast chat profile unless ops/search tools are requested
 
 models:
   group:

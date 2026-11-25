@@ -58,6 +58,8 @@ class BehaviorConfig(BaseModel):
     typing_min_seconds: float = 1.5
     typing_max_seconds: float = 8.0
     reactions_enabled: bool = True
+    cross_bot_banter_enabled: bool = False
+    cross_bot_cooldown_seconds: float = Field(default=600.0, ge=30.0)
     spontaneous_replies: SpontaneousRepliesConfig = Field(default_factory=SpontaneousRepliesConfig)
 
 
@@ -286,6 +288,7 @@ class AntigravityProviderConfig(BaseModel):
     # `ops_cwd`, when set, remains an explicit override.
     ops_workspace_dir: Optional[str] = "data/ops_workspace"
     ops_tools_default_mode: Literal["on", "admin", "off"] = "on"
+    admin_dm_ops_on_demand: bool = False
 
     @field_validator("ops_tools_default_mode", mode="before")
     @classmethod
