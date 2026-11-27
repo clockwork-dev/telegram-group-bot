@@ -772,7 +772,7 @@ async def test_orchestrator_doc_only_reply_and_error_resilience(tmp_path: Path) 
 @pytest.mark.asyncio
 async def test_orchestrator_proactive_cron_digest_delivery_and_memory_save(tmp_path: Path) -> None:
     """Verify orchestrator delivers cron digest with empty chat_states and persists to MemoryStore."""
-    from datetime import datetime
+    from datetime import datetime, timedelta
     from unittest.mock import AsyncMock, MagicMock
     from zoneinfo import ZoneInfo
 
@@ -780,6 +780,7 @@ async def test_orchestrator_proactive_cron_digest_delivery_and_memory_save(tmp_p
     from bot.core.models import ProviderResponse
     from bot.main import GroupBotOrchestrator
     from bot.media.processor import MediaProcessor
+    from bot.proactive.cron import CronExpression
 
     config_mgr = ConfigManager(config_dir=Path("config").resolve())
     if not config_mgr.bot.telegram.allowed_chat_ids:
@@ -832,14 +833,20 @@ async def test_orchestrator_proactive_cron_digest_delivery_and_memory_save(tmp_p
         assert chat_id in kwargs["get_target_chat_ids"]()
 
     kyiv = ZoneInfo("Europe/Kyiv")
+    morning_job = next(
+        j for j in config_mgr.bot.proactive.cron_digests if j.id == "morning_digest"
+    )
+    due_slot = CronExpression.parse(
+        morning_job.cron, timezone=morning_job.timezone
+    ).next_run(datetime(2026, 11, 14, 0, 0, 0, tzinfo=kyiv))
     orchestrator.proactive_engine.init_cron_cursor(
-        now_dt=datetime(2026, 11, 14, 8, 59, 30, tzinfo=kyiv)
+        now_dt=due_slot - timedelta(seconds=30)
     )
     await orchestrator.proactive_engine.run_proactive_tick(
         get_chat_states=lambda: orchestrator.chat_states,
         send_message_fn=orchestrator._send_proactive,
         get_target_chat_ids=orchestrator._get_proactive_target_chat_ids,
-        now_dt=datetime(2026, 11, 14, 9, 0, 25, tzinfo=kyiv),
+        now_dt=due_slot + timedelta(seconds=25),
     )
 
     mock_userbot.send_reply.assert_awaited_once()

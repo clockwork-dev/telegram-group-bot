@@ -163,11 +163,31 @@ class MemoryStore:
                     text, reply_to_msg_id, media_type, media_summary, compacted
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, telegram_msg_id) DO UPDATE SET
-                    author_name = excluded.author_name,
-                    text = excluded.text,
-                    reply_to_msg_id = excluded.reply_to_msg_id,
-                    media_type = excluded.media_type,
-                    media_summary = excluded.media_summary,
+                    author_name = CASE
+                        WHEN excluded.author_name IS NOT NULL
+                         AND TRIM(excluded.author_name, ' ' || char(9) || char(10) || char(13)) != ''
+                        THEN excluded.author_name
+                        ELSE messages.author_name
+                    END,
+                    text = CASE
+                        WHEN excluded.text IS NOT NULL
+                         AND TRIM(excluded.text, ' ' || char(9) || char(10) || char(13)) != ''
+                        THEN excluded.text
+                        ELSE messages.text
+                    END,
+                    reply_to_msg_id = COALESCE(excluded.reply_to_msg_id, messages.reply_to_msg_id),
+                    media_type = CASE
+                        WHEN excluded.media_type IS NOT NULL
+                         AND TRIM(excluded.media_type, ' ' || char(9) || char(10) || char(13)) != ''
+                        THEN excluded.media_type
+                        ELSE messages.media_type
+                    END,
+                    media_summary = CASE
+                        WHEN excluded.media_summary IS NOT NULL
+                         AND TRIM(excluded.media_summary, ' ' || char(9) || char(10) || char(13)) != ''
+                        THEN excluded.media_summary
+                        ELSE messages.media_summary
+                    END,
                     compacted = MAX(messages.compacted, excluded.compacted)
                 """,
                 (

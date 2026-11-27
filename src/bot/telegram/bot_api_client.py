@@ -20,7 +20,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from bot.telegram.client import (
     MAX_DOCUMENT_SIZE_BYTES,
@@ -478,6 +478,8 @@ class _BotAPIDownloaderClient:
 class TelegramBotAPIClient:
     """Asynchronous Telegram Bot API client using long-polling (`getUpdates`)."""
 
+    _RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 3.0)
+
     def __init__(
         self,
         bot_token: str,
@@ -493,6 +495,7 @@ class TelegramBotAPIClient:
         backlog_callback: Optional[Callable[[IncomingMessage], Awaitable[None]]] = None,
         sanitizer: Optional["SecretSanitizer"] = None,
         cross_bot_banter_enabled: bool = False,
+        retry_backoff_seconds: Optional[Sequence[float]] = None,
     ) -> None:
         self.bot_token = bot_token.strip()
         if not self.bot_token:
@@ -539,6 +542,10 @@ class TelegramBotAPIClient:
         self._polling_task: Optional[asyncio.Task] = None
         self._offset: int = 0
         self._heuristics = ReplyHeuristics()
+        if retry_backoff_seconds is not None:
+            self._RETRY_BACKOFF_SECONDS = tuple(
+                max(0.0, float(s)) for s in retry_backoff_seconds
+            )
 
     def sync_access_lists(
         self,
@@ -597,8 +604,14 @@ class TelegramBotAPIClient:
         data_bytes: Optional[bytes],
         headers: Dict[str, str],
         timeout: float = 35.0,
+        retry_backoff_seconds: Optional[Sequence[float]] = None,
     ) -> Dict[str, Any]:
         url = self._api_url(method)
+        backoff_schedule = (
+            tuple(max(0.0, float(s)) for s in retry_backoff_seconds)
+            if retry_backoff_seconds is not None
+            else self._RETRY_BACKOFF_SECONDS
+        )
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             req = urllib.request.Request(url, data=data_bytes, headers=headers)
@@ -628,14 +641,20 @@ class TelegramBotAPIClient:
                     raise RuntimeError(
                         f"Telegram Bot API network error on {method}: {safe_exc}"
                     ) from None
+                delay = (
+                    backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)]
+                    if backoff_schedule
+                    else 0.0
+                )
                 logger.warning(
-                    "Transient network error on Bot API %s (attempt %d/%d): %s. Retrying in 0.2s...",
+                    "Transient network error on Bot API %s (attempt %d/%d): %s. Retrying in %.1fs...",
                     method,
                     attempt,
                     max_attempts,
                     safe_exc,
+                    delay,
                 )
-                time.sleep(0.2)
+                time.sleep(delay)
         raise RuntimeError(f"Telegram Bot API {method} exhausted retries.")
 
     def _sync_call_api(

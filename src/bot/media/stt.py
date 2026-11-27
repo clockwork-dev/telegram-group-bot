@@ -44,7 +44,7 @@ DEFAULT_MAX_DURATION_SEC = 120
 DEFAULT_TIMEOUT_SEC = 45.0
 DEFAULT_ALLOWED_LANGUAGES = ("ru", "uk")
 DEFAULT_MODEL_DIR = "data/models/whisper"
-DEFAULT_IDLE_UNLOAD_SEC = 600.0
+DEFAULT_IDLE_UNLOAD_SEC = 180.0
 WHISPER_SAMPLE_RATE = 16000
 
 _UNSET = object()
@@ -190,6 +190,50 @@ def _select_best_allowed_language(
             return best_lang, best_prob
 
     return allowed_languages[0], None
+
+
+def _has_cached_whisper_model(model_path: Path, model_size: str) -> bool:
+    """Return True if cached faster-whisper weights (`model.bin`) exist locally."""
+    if not model_path.exists():
+        return False
+    if (model_path / "model.bin").is_file():
+        return True
+
+    cleaned_size = (model_size or "").strip()
+    if not cleaned_size:
+        return False
+
+    candidate_repo_dirs: list[Path] = []
+    try:
+        from faster_whisper.utils import _MODELS as _FW_MODELS  # type: ignore[import-not-found]
+    except ImportError:
+        _FW_MODELS = {}
+
+    repo_id = _FW_MODELS.get(cleaned_size)
+    if isinstance(repo_id, str) and "/" in repo_id:
+        candidate_repo_dirs.append(model_path / f"models--{repo_id.replace('/', '--')}")
+    if "/" in cleaned_size:
+        candidate_repo_dirs.append(model_path / f"models--{cleaned_size.replace('/', '--')}")
+    else:
+        default_hf_dir = model_path / f"models--Systran--faster-whisper-{cleaned_size}"
+        if default_hf_dir not in candidate_repo_dirs:
+            candidate_repo_dirs.append(default_hf_dir)
+        direct_subdir = model_path / cleaned_size
+        if (direct_subdir / "model.bin").is_file():
+            return True
+
+    for repo_dir in candidate_repo_dirs:
+        if not repo_dir.is_dir():
+            continue
+        if (repo_dir / "model.bin").is_file():
+            return True
+        snapshots_dir = repo_dir / "snapshots"
+        if snapshots_dir.is_dir() and any(
+            p.is_file() for p in snapshots_dir.glob("*/model.bin")
+        ):
+            return True
+
+    return False
 
 
 class STTTranscriber:
@@ -341,25 +385,57 @@ class STTTranscriber:
                 )
 
             download_root: Optional[str] = None
+            has_local_cache = False
             if self.model_dir:
                 model_path = Path(self.model_dir).resolve()
                 model_path.mkdir(parents=True, exist_ok=True)
                 download_root = str(model_path)
+                has_local_cache = _has_cached_whisper_model(model_path, self.model_size)
+
+            base_kwargs: dict[str, Any] = {
+                "device": "cpu",
+                "compute_type": self.compute_type,
+                "cpu_threads": self.cpu_threads,
+                "download_root": download_root,
+            }
 
             logger.info(
-                "Loading faster-whisper model size=%s compute_type=%s cpu_threads=%s model_dir=%s",
+                "Loading faster-whisper model size=%s compute_type=%s cpu_threads=%s model_dir=%s local_cache=%s",
                 self.model_size,
                 self.compute_type,
                 self.cpu_threads,
                 download_root,
+                has_local_cache,
             )
-            self._model = factory(
-                self.model_size,
-                device="cpu",
-                compute_type=self.compute_type,
-                cpu_threads=self.cpu_threads,
-                download_root=download_root,
-            )
+            if has_local_cache:
+                try:
+                    self._model = factory(
+                        self.model_size,
+                        **base_kwargs,
+                        local_files_only=True,
+                    )
+                    return self._model
+                except TypeError:
+                    self._model = factory(self.model_size, **base_kwargs)
+                    return self._model
+                except (OSError, RuntimeError, ValueError) as exc:
+                    logger.warning(
+                        "Cached faster-whisper load with local_files_only=True failed (size=%s, dir=%s): %s; retrying with online fallback.",
+                        self.model_size,
+                        download_root,
+                        exc,
+                    )
+                    try:
+                        self._model = factory(
+                            self.model_size,
+                            **base_kwargs,
+                            local_files_only=False,
+                        )
+                    except TypeError:
+                        self._model = factory(self.model_size, **base_kwargs)
+                    return self._model
+
+            self._model = factory(self.model_size, **base_kwargs)
             return self._model
 
     def _run_model_transcribe(

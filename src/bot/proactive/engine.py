@@ -1,12 +1,13 @@
 """Proactive Engine with Quiet Hours, Silence Detection, Cooldowns & Cron News Digests."""
 
 import asyncio
+import inspect
 import logging
 import random
 import time as time_mod
 from collections import OrderedDict, deque
 from dataclasses import dataclass
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
@@ -14,7 +15,7 @@ from bot.config.manager import ConfigManager
 from bot.memory.db import MemoryStore
 from bot.memory.fts import FactRecord
 from bot.proactive.cron import CronExpression
-from bot.proactive.digest import NewsDigestGenerator
+from bot.proactive.digest import NewsDigestGenerator, extract_previous_digest_headlines
 from bot.proactive.humor import HumorGenerator
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,54 @@ class ProactiveEngine:
             return t >= start_t or t < end_t
         return start_t <= t < end_t
 
+    def _has_upcoming_cron_digest(
+        self,
+        chat_id: int,
+        dt_now: datetime,
+        horizon_minutes: float = 90.0,
+    ) -> bool:
+        """Return True if an enabled cron digest for `chat_id` is due within `(dt_now, dt_now + horizon]`."""
+        if not self.config_mgr.bot or not self.config_mgr.bot.proactive.enabled:
+            return False
+        if horizon_minutes <= 0:
+            return False
+
+        proactive_cfg = self.config_mgr.bot.proactive
+        jobs = getattr(proactive_cfg, "cron_digests", None) or []
+        if not jobs:
+            return False
+
+        now_utc = self._resolve_utc_dt(now_dt=dt_now)
+        end_utc = now_utc + timedelta(minutes=float(horizon_minutes))
+        target_cid = int(chat_id)
+
+        for job in jobs:
+            if not getattr(job, "enabled", True):
+                continue
+
+            job_chat_ids = getattr(job, "chat_ids", None) or []
+            if job_chat_ids and target_cid not in {int(cid) for cid in job_chat_ids}:
+                continue
+
+            try:
+                cron_expr = CronExpression.parse(job.cron, timezone=job.timezone)
+            except ValueError:
+                continue
+
+            slots = cron_expr.due_slots(now_utc, end_utc, max_lookback_minutes=None)
+            if not slots:
+                continue
+
+            respect_qh = bool(getattr(job, "respect_quiet_hours", True))
+            for slot_dt in slots:
+                if respect_qh and self.is_in_quiet_hours(slot_dt):
+                    continue
+                if (job.id, target_cid, slot_dt.isoformat()) in self._sent_cron_slots:
+                    continue
+                return True
+
+        return False
+
     def check_triggers(
         self,
         chat_id: int,
@@ -202,6 +251,10 @@ class ProactiveEngine:
 
         # Anti-spam cooldown check
         if (now - last_bot_msg_time) < cooldown_sec:
+            return None
+
+        # Suppress silence_breaker / scheduled_banter right before an upcoming cron digest
+        if self._has_upcoming_cron_digest(chat_id=chat_id, dt_now=dt_now):
             return None
 
         # 1. Silence trigger check
@@ -498,27 +551,80 @@ class ProactiveEngine:
         proactive_cfg = self.config_mgr.bot.proactive
         forbidden_topics, sensitive_topics = self._collect_exclusion_topics()
 
-        recent_cache: Dict[int, List[Any]] = {}
+        behavior_cfg = getattr(self.config_mgr.bot, "behavior", None)
+        configured_names = list(getattr(behavior_cfg, "bot_names", None) or [])
+        known_bot_names = list(
+            dict.fromkeys(
+                [
+                    *configured_names,
+                    "піструнькиня",
+                    "пиструнькиня",
+                    "Джефф",
+                    "jeff",
+                    "Bot",
+                    "бот",
+                ]
+            )
+        )
+
+        accepts_prev_items = True
+        try:
+            sig = inspect.signature(self.digest_gen.generate_digest)
+            params = sig.parameters
+            accepts_prev_items = (
+                "previous_digest_items" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_prev_items = True
+
+        history_cache: Dict[int, List[Any]] = {}
         deliveries: List[CronDigestDelivery] = []
 
         for job, cid, slot_dt in due_items:
-            if cid not in recent_cache:
-                recent_cache[cid] = await self.memory_store.get_recent_history(cid, limit=10)
-            recent_messages = recent_cache[cid]
-
-            text = await self.digest_gen.generate_digest(
-                slot_name=job.id,
-                slot_label=job.slot_label,
-                timezone=job.timezone,
-                now_dt=slot_dt,
-                topics=job.topics or None,
-                prompt_hint=job.prompt_hint,
-                recent_messages=recent_messages,
-                forbidden_topics=forbidden_topics,
-                sensitive_topics=sensitive_topics,
-                humor_style=proactive_cfg.humor_style,
-                fallback_when_no_provider=fallback_when_no_provider,
+            if cid not in history_cache:
+                history_cache[cid] = list(
+                    await self.memory_store.get_recent_history(cid, limit=40)
+                )
+            full_history = history_cache[cid]
+            recent_messages = full_history[-10:]
+            previous_digest_items = extract_previous_digest_headlines(
+                full_history,
+                bot_names=known_bot_names,
             )
+            if not previous_digest_items:
+                previous_digest_items = extract_previous_digest_headlines(
+                    [
+                        m
+                        for m in full_history
+                        if len((getattr(m, "text", None) or "").strip()) >= 350
+                    ]
+                )
+
+            digest_kwargs: Dict[str, Any] = {
+                "slot_name": job.id,
+                "slot_label": job.slot_label,
+                "timezone": job.timezone,
+                "now_dt": slot_dt,
+                "topics": job.topics or None,
+                "prompt_hint": job.prompt_hint,
+                "recent_messages": recent_messages,
+                "forbidden_topics": forbidden_topics,
+                "sensitive_topics": sensitive_topics,
+                "humor_style": proactive_cfg.humor_style,
+                "fallback_when_no_provider": fallback_when_no_provider,
+            }
+            if accepts_prev_items:
+                try:
+                    text = await self.digest_gen.generate_digest(
+                        **digest_kwargs,
+                        previous_digest_items=previous_digest_items,
+                    )
+                except TypeError:
+                    accepts_prev_items = False
+                    text = await self.digest_gen.generate_digest(**digest_kwargs)
+            else:
+                text = await self.digest_gen.generate_digest(**digest_kwargs)
             if not text:
                 continue
 

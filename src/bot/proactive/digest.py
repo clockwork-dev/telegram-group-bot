@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 from datetime import datetime
 from typing import Any, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
@@ -13,6 +14,13 @@ from bot.memory.db import ChatMessage
 logger = logging.getLogger(__name__)
 
 MAX_TELEGRAM_DIGEST_CHARS = 3800
+MAX_DIGEST_HEADLINE_CHARS = 160
+
+_BULLET_LINE_RE = re.compile(
+    r"^\s*(?:[•▪▫▸►‣⁃]\s*|[-—–]\s+|\*\s+(?!\*)|\d{1,2}[.)]\s+|[\U0001F300-\U0001FAFF\u2600-\u27BF]\ufe0f?\s+)(.+)$"
+)
+_MD_EMPHASIS_RE = re.compile(r"(\*\*|__|`)+")
+_WHITESPACE_RE = re.compile(r"\s+")
 
 _RUSSIAN_WEEKDAYS = (
     "понедельник",
@@ -172,6 +180,84 @@ def _truncate_telegram_text(text: str, max_chars: int = MAX_TELEGRAM_DIGEST_CHAR
     return cleaned[:split_at].rstrip() + "..."
 
 
+def _summarize_bullet_headline(raw_bullet: str, max_chars: int = MAX_DIGEST_HEADLINE_CHARS) -> str:
+    """Normalize a single digest bullet line into a compact 1-line headline summary."""
+    cleaned = _MD_EMPHASIS_RE.sub("", raw_bullet or "")
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip(" \t\r\n-—–•*")
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cutoff = max_chars - 3
+    split_at = cleaned.rfind(" ", 0, cutoff)
+    if split_at < cutoff // 2:
+        split_at = cutoff
+    return cleaned[:split_at].rstrip(" ,;:-—–") + "..."
+
+
+def extract_previous_digest_headlines(
+    messages: Optional[Sequence[ChatMessage]],
+    bot_id: Optional[int] = None,
+    bot_names: Optional[Sequence[str]] = None,
+    max_digests: int = 3,
+    max_items: int = 15,
+) -> List[str]:
+    """Extract concise 1-line story headlines from prior digest messages in chat history."""
+    if not messages or max_digests <= 0 or max_items <= 0:
+        return []
+
+    bot_names_lower = {
+        n.strip().lower() for n in (bot_names or []) if isinstance(n, str) and n.strip()
+    }
+    filter_by_author = (bot_id is not None and int(bot_id) > 0) or bool(bot_names_lower)
+
+    digest_bullet_groups: List[List[str]] = []
+    for msg in reversed(list(messages)):
+        if filter_by_author:
+            msg_uid = getattr(msg, "user_id", None)
+            msg_author = (getattr(msg, "author_name", "") or "").strip().lower()
+            matches_id = bot_id is not None and int(bot_id) > 0 and msg_uid == int(bot_id)
+            matches_name = bool(bot_names_lower) and msg_author in bot_names_lower
+            if not (matches_id or matches_name):
+                continue
+
+        raw_text = (getattr(msg, "text", None) or "").strip()
+        if not raw_text:
+            continue
+
+        extracted_bullets: List[str] = []
+        for line in raw_text.splitlines():
+            match = _BULLET_LINE_RE.match(line)
+            if not match:
+                continue
+            summary = _summarize_bullet_headline(match.group(1))
+            if len(summary) >= 8:
+                extracted_bullets.append(summary)
+
+        is_digest = len(extracted_bullets) >= 2 or (
+            len(raw_text) >= 350 and len(extracted_bullets) >= 1
+        )
+        if not is_digest:
+            continue
+
+        digest_bullet_groups.append(extracted_bullets)
+        if len(digest_bullet_groups) >= max_digests:
+            break
+
+    seen_lower: set[str] = set()
+    headlines: List[str] = []
+    for group in digest_bullet_groups:
+        for item in group:
+            norm = item.lower()
+            if norm in seen_lower:
+                continue
+            seen_lower.add(norm)
+            headlines.append(item)
+            if len(headlines) >= max_items:
+                return headlines
+    return headlines
+
+
 class NewsDigestGenerator:
     """Generates sarcastic Russian news digests grounded in live search_web results."""
 
@@ -201,6 +287,7 @@ class NewsDigestGenerator:
         forbidden_topics: Optional[Sequence[str]] = None,
         sensitive_topics: Optional[Sequence[str]] = None,
         humor_style: str = "edgy_sarcasm",
+        previous_digest_items: Optional[Sequence[str]] = None,
     ) -> str:
         """Construct structured news digest prompt with exact date, search_web rules, and taboos."""
         effective_label = (slot_label or slot_name or "morning").strip()
@@ -222,20 +309,21 @@ class NewsDigestGenerator:
 
         if slot_kind == "morning":
             slot_brief = (
-                f"Слот: {effective_label} (утренний дайджест). Задай тон бодрого, язвительного "
-                "утреннего брифинга к кофе: что мир уже успел натворить за ночь и к этому часу, "
-                "и дай едкое утреннее напутствие в финале."
+                f"Слот: {effective_label} (утренний дайджест). Задай тон бодрого, остроумного "
+                "утреннего брифинга к кофе: живой срез свежих, курьёзных и обнадёживающих событий "
+                "за ночь и утро с метким утренним напутствием."
             )
         elif slot_kind == "evening":
             slot_brief = (
-                f"Слот: {effective_label} (вечерний дайджест). Задай тон циничных итогов дня: "
-                "что человечество успело сломать, выкинуть или провалить за сегодняшний день, "
-                "и заверши едкой вечерней репликой перед отдыхом или посиделками."
+                f"Слот: {effective_label} (вечерний дайджест). Задай тон остроумных и ироничных "
+                "итогов дня: чем мир удивил, насмешил и реально порадовал за сегодня, "
+                "и заверши живой вечерней репликой перед отдыхом."
             )
         else:
             slot_brief = (
-                f"Слот: {effective_label} (тематическая сводка). Собери свежий срез главных и самых "
-                "абсурдных событий за последние 24 часа и заверши язвительной концовкой под текущее время суток."
+                f"Слот: {effective_label} (тематическая сводка). Собери свежий, динамичный срез "
+                "главных, курьёзных и крутых событий за последние 24 часа и заверши остроумной "
+                "концовкой под текущее время суток."
             )
 
         slot_id_note = ""
@@ -246,13 +334,34 @@ class NewsDigestGenerator:
         if prompt_hint and prompt_hint.strip():
             hint_block = f"\nДОПОЛНИТЕЛЬНЫЙ ФОКУС / ПОЖЕЛАНИЕ:\n{prompt_hint.strip()}\n"
 
+        if previous_digest_items is None:
+            resolved_prev_items = extract_previous_digest_headlines(recent_messages)
+        else:
+            seen_prev: set[str] = set()
+            resolved_prev_items = []
+            for raw_item in previous_digest_items:
+                cleaned_item = _summarize_bullet_headline(str(raw_item))
+                if cleaned_item and cleaned_item.lower() not in seen_prev:
+                    seen_prev.add(cleaned_item.lower())
+                    resolved_prev_items.append(cleaned_item)
+
+        prev_digests_block = ""
+        if resolved_prev_items:
+            prev_lines = "\n".join(f"- {item}" for item in resolved_prev_items)
+            prev_digests_block = (
+                "\nУЖЕ ОПУБЛИКОВАННЫЕ СЮЖЕТЫ В ПРОШЛЫХ СВОДКАХ "
+                "(КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО ПОВТОРЯТЬ ЭТИ НОВОСТИ, КОМПАНИИ И СОБЫТИЯ — "
+                "ИЩИ НОВЫЕ ИНФОПОВОДЫ):\n"
+                f"{prev_lines}\n"
+            )
+
         context_str = _format_recent_context(recent_messages)
         exclusions_str = (
             "\n".join(f"- {topic}" for topic in all_exclusions) if all_exclusions else "- Нет"
         )
 
-        prompt = f"""Ты — піструнькиня (Джефф), независимая, острая на язык и немного циничная подруга в дружеском Telegram-чате.
-У тебя свой взгляд на мир, своё настроение и свой вкус — ты приносишь живую подборку реальных новостей с едкими комментариями, а не сухую сводку и не заезженные внутренние шутки чата.
+        prompt = f"""Ты — піструнькиня (Джефф), независимая, острая на язык и живая подруга в дружеском Telegram-чате.
+У тебя свой взгляд на мир, своё настроение и свой вкус — ты приносишь бодрую, лаконичную подборку реальных новостей с остроумными комментариями, а не душную простыню текста и не заезженные внутренние шутки чата.
 
 ТЕКУЩАЯ ДАТА И ВРЕМЯ:
 - Дата: {human_date}
@@ -261,9 +370,9 @@ class NewsDigestGenerator:
 
 ОБЯЗАТЕЛЬНЫЙ ПОИСК РЕАЛЬНЫХ НОВОСТЕЙ (`search_web`):
 1. ПЕРЕД тем как писать текст, ОБЯЗАТЕЛЬНО используй инструмент `search_web` (сделай максимум 1–2 ёмких сводных запроса и опирайся на поисковые сниппеты; НЕ вызывай `read_url_content`, чтобы не тратить лишние шаги), чтобы найти РЕАЛЬНЫЕ свежие новости за {iso_date} и последние 24 часа.
-2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать новости, придумывать события, даты, компании или цитаты из головы. Если первый запрос не дал инфоповодов — сделай максимум один уточняющий запрос `search_web` по разрешённым направлениям.
+2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать новости, придумывать события, даты, компании или цитаты из головы. Если первый запрос не дал новых инфоповодов — сделай максимум один уточняющий запрос `search_web` по разрешённым направлениям (включая науку, космос, медицину и технологии).
 3. Приоритетные темы: {topics_str}.
-{hint_block}
+{hint_block}{prev_digests_block}
 ВАЙБ ЧАТА (ПОСЛЕДНИЕ СООБЩЕНИЯ — только пассивный фон; НЕ пересказывай их и НЕ впихивай мемы/тропы чата в новости):
 {context_str}
 
@@ -272,13 +381,14 @@ class NewsDigestGenerator:
 Ни при каких обстоятельствах не включай новости, имена, локации или шутки, связанные с этим списком.
 
 ФОРМАТ И СТИЛЬ ВЫВОДА:
-1. Пиши на живом, естественном русском языке от первого лица в женском роде («я глянула», «сама в шоке», «принесла вам»).
-2. Стиль: {humor_style} — острый сарказм, живая ирония и собственный вкус без унылого официоза, морализаторства и зацикленности на старых приколах чата.
-3. Структура:
-   - Короткий цепляющий заголовок-заход с отсылкой к дате/времени суток.
-   - 4–6 ёмких буллитов (например, с `•` или подходящим эмодзи в начале строки): в каждом — реальный свежий инфоповод за последние 24 часа + едкий ироничный комментарий.
-   - Короткая язвительная финальная фраза / утренний или вечерний панч.
-4. Длина: ориентир ~900–2800 символов, строго не длиннее {MAX_TELEGRAM_DIGEST_CHARS} символов (формат одного сообщения в Telegram).
+1. Пиши на живом, естественном русском языке от первого лица в женском роде («я глянула», «сама удивилась», «принесла вам»).
+2. Стиль: {humor_style} — живая ирония, острый ум и лёгкость без унылого официоза, морализаторства и сплошного думскроллинга.
+3. Структура и баланс настроения:
+   - Короткий свежий заголовок-заход (1–2 предложения) под дату и время суток. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ заезженные мрачные штампы вроде «поминки по здравому смыслу», «перекличка выживших в дурдоме цивилизации», «выжившие» или «человечество снова сошло с рельсов».
+   - Ровно 3–4 ёмких, лаконичных буллита (с `•` в начале строки; НЕ раздувай сводку до 4–6 длинных абзацев и не лей многословную воду — максимум 2–3 плотных предложения на буллит).
+   - ОБЯЗАТЕЛЬНЫЙ ПОЗИТИВНЫЙ БАЛАНС: минимум 1 буллит должен быть про реально позитивную, крутую или обнадёживающую новость (научное открытие, медицина, космос, природа, полезные технологии), поданную живо и остроумно БЕЗ депрессивной, обесценивающей или мрачной приписки в конце.
+   - Короткая бодрая или ироничная финальная фраза на 1 предложение.
+4. Длина: компактный ориентир ~700–1800 символов, строго не длиннее {MAX_TELEGRAM_DIGEST_CHARS} символов (формат одного быстро читаемого сообщения в Telegram).
 5. Без AI-штампов («Привет! Вот дайджест...», «По результатам поиска...», «Надеюсь, было полезно!»), без тегов `[DOC:...]` и `[REACT:...]`. Выведи только готовый текст дайджеста."""
         return prompt.strip()
 
@@ -336,6 +446,7 @@ class NewsDigestGenerator:
         system_instructions: Optional[str] = None,
         fallback_when_no_provider: bool = True,
         fallback_on_error: bool = False,
+        previous_digest_items: Optional[Sequence[str]] = None,
     ) -> Optional[str]:
         """Generate a real-news sarcastic digest via provider or explicit fallback."""
         effective_label = (slot_label or slot_name or "morning").strip()
@@ -350,6 +461,7 @@ class NewsDigestGenerator:
             forbidden_topics=forbidden_topics,
             sensitive_topics=sensitive_topics,
             humor_style=humor_style,
+            previous_digest_items=previous_digest_items,
         )
 
         if self.provider is None:
