@@ -463,7 +463,7 @@ async def test_quota_warnings_ttl_and_sqlite_compacted_monotonicity_and_ffmpeg_t
 
 @pytest.mark.asyncio
 async def test_per_model_rate_limit_does_not_block_other_models(tmp_path: Path) -> None:
-    """Tripping cooldown on gemini-4-hydrogen (e.g. image gen 429) must NOT freeze group chat (gemini-3.8-flash)."""
+    """Tripping cooldown on gemini-4-neon must NOT freeze group chat (gemini-4-hydrogen), and vice versa via fallback."""
     from bot.antigravity import AntigravityConfig, AntigravityProvider
 
     cfg_mgr = _make_config(tmp_path)
@@ -472,15 +472,15 @@ async def test_per_model_rate_limit_does_not_block_other_models(tmp_path: Path) 
     ub = _MockUserbot()
 
     provider = AntigravityProvider(AntigravityConfig(data_dir=tmp_path / "agy", enable_sdk=False))
-    provider.trigger_cooldown(300.0, reason="429 image", model="gemini-4-hydrogen")
-    assert provider.is_rate_limited() is True  # default config.model is gemini-4-hydrogen
-    assert provider.is_rate_limited(model="gemini-3.8-flash") is False
+    provider.trigger_cooldown(300.0, reason="429 image", model="gemini-4-neon")
+    assert provider.is_rate_limited(model="gemini-4-neon") is True
+    assert provider.is_rate_limited(model="gemini-4-hydrogen") is False
 
     calls: list[str] = []
 
     async def _fake_gen(**kwargs):
         calls.append(kwargs.get("model") or "")
-        return ProviderResponse(text="работаю на flash", model=kwargs.get("model") or "gemini-3.8-flash")
+        return ProviderResponse(text="работаю на hydrogen", model=kwargs.get("model") or "gemini-4-hydrogen")
 
     provider.generate_response = _fake_gen  # type: ignore[method-assign]
 
@@ -499,13 +499,82 @@ async def test_per_model_rate_limit_does_not_block_other_models(tmp_path: Path) 
         await orch.handle_incoming_message(
             _msg(msg_id=1, chat_id=GROUP_ID, sender_id=FRIEND_ID, text="Jeff ты тут?", is_mention=True)
         )
-        assert calls == ["gemini-3.8-flash"]
-        assert ub.replies and "работаю на flash" in ub.replies[-1]["text"]
+        assert calls == ["gemini-4-hydrogen"]
+        assert ub.replies and "работаю на hydrogen" in ub.replies[-1]["text"]
 
         # When ALL candidate models are rate-limited, _is_provider_rate_limited returns True
-        for m in ("gemini-3.8-flash", "claude-sonnet-5-5", "gpt-oss-120b-medium"):
+        for m in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5", "claude-opus-5-5"):
             provider.trigger_cooldown(300.0, reason="429", model=m)
         assert orch._is_provider_rate_limited(role="group") is True
         assert orch.proactive_engine._is_provider_rate_limited() is True
+    finally:
+        await orch.stop()
+
+
+@pytest.mark.asyncio
+async def test_invalid_model_selection_and_retired_model_auto_fallback(tmp_path: Path) -> None:
+    """Retired agy models (invalid model selection / --effort unsupported) classify as MODEL_NOT_FOUND and auto-rotate."""
+    from bot.antigravity.errors import AntigravityError, ErrorCategory, classify_error
+
+    err_effort = (
+        'Antigravity model error: invalid model selection (--model "gemini-3.8-flash" --effort "low"): '
+        '--effort is not supported for model "gemini-3.8-flash"'
+    )
+    err_unknown = (
+        'Antigravity model error: invalid model selection (--model "gemini-3.8-flash" --effort ""): '
+        "model gemini-3.8-flash is not recognized as a known model or custom model in settings"
+    )
+    for err_text in (err_effort, err_unknown):
+        verdict = classify_error(err_text)
+        assert verdict.category == ErrorCategory.MODEL_NOT_FOUND
+        assert verdict.should_fallback is True
+
+    cfg_mgr = _make_config(tmp_path)
+    store = MemoryStore(db_path=str(tmp_path / "retired_fallback.sqlite"))
+    await store.init_db()
+    ub = _MockUserbot()
+
+    tried_models: list[str] = []
+
+    class _FallbackProvider:
+        async def generate_response(self, **kwargs):
+            m = kwargs.get("model") or ""
+            tried_models.append(m)
+            if m == "gemini-4-hydrogen":
+                raise AntigravityError(err_effort)
+            return ProviderResponse(text="Фоллбэк на neon сработал!", model=m)
+
+        def close(self) -> None:
+            pass
+
+    orch = GroupBotOrchestrator(
+        config_mgr=cfg_mgr,
+        memory_store=store,
+        provider=_FallbackProvider(),
+        userbot=ub,
+        debounce_seconds=0.0,
+    )
+    try:
+        await orch.handle_incoming_message(
+            _msg(msg_id=10, chat_id=GROUP_ID, sender_id=FRIEND_ID, text="Джефф, алло!", is_mention=True)
+        )
+        assert tried_models == ["gemini-4-hydrogen", "gemini-4-neon"]
+        assert ub.replies and "Фоллбэк на neon сработал!" in ub.replies[-1]["text"]
+
+        #Digest and banter generators also rotate away from cooled-down/retired models
+        digest_models: list[str] = []
+
+        class _DigestProvider:
+            async def generate_response(self, **kwargs):
+                m = kwargs.get("model") or ""
+                digest_models.append(m)
+                if m == "gemini-4-neon":
+                    raise AntigravityError(err_unknown)
+                return ProviderResponse(text="• Свежая новость науки и космоса", model=m)
+
+        digest_gen = NewsDigestGenerator(provider=_DigestProvider(), quota_manager=orch.quota_manager)
+        digest_text = await digest_gen.generate_digest(slot_name="morning", fallback_on_error=False)
+        assert digest_models == ["gemini-4-neon", "gemini-4-carbon"]
+        assert digest_text is not None and "Свежая новость" in digest_text
     finally:
         await orch.stop()

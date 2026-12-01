@@ -1813,13 +1813,12 @@ async def test_prod_f7_04_hard_rate_limit_in_logs_aborts_and_cools_only_affected
         model_dm, _ = qm.select_model("dm_admin")
         assert model_dm != "gemini-4-hydrogen"
         model_group, _ = qm.select_model("group")
-        assert model_group == "gemini-3.8-flash"
+        assert model_group == "gemini-4-neon"
 
         qm2 = _make_quota_manager(store)
         qm2.record_rate_limit("gemini-4-hydrogen", retry_after=120.0, bucket_wide=True, reason="bucket 429")
         model_after_bucket, _ = qm2.select_model("group")
-        assert not model_after_bucket.startswith("gemini-3.8-flash")
-        assert not model_after_bucket.startswith("gemini-4-hydrogen")
+        assert not model_after_bucket.startswith("gemini-")
     finally:
         await store.close()
 
@@ -2069,8 +2068,8 @@ async def test_prod_f9_02_economy_mode_switches_router_to_light_model(tmp_path: 
         assert qm.is_economy_mode() is True
         grp_m, grp_e = qm.select_model("group")
         pro_m, pro_e = qm.select_model("proactive")
-        assert grp_m == "gemini-3.8-flash"
-        assert pro_m == "gemini-3.8-flash"
+        assert grp_m == "gemini-4-hydrogen"
+        assert pro_m == "gemini-4-hydrogen"
         assert grp_e == "low"
         assert pro_e == "low"
     finally:

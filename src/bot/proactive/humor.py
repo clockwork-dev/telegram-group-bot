@@ -5,6 +5,7 @@ import logging
 import random
 from typing import Any, List, Optional
 
+from bot.antigravity.errors import ErrorCategory, classify_error, extract_retry_after
 from bot.config.models import FriendProfile
 from bot.memory.db import ChatMessage
 from bot.memory.fts import FactRecord
@@ -205,53 +206,93 @@ class HumorGenerator:
                 if limited:
                     logger.info("Skipping proactive banter generation while provider is rate-limited.")
                     return ""
-            try:
-                # Support AntigravityProvider interface
-                if hasattr(self.provider, "generate_response"):
+            if hasattr(self.provider, "generate_response"):
+                tried_models: set[str] = set()
+                max_tries = 1
+                if self.quota_manager is not None and hasattr(self.quota_manager, "model_router"):
+                    fb_list = getattr(self.quota_manager.model_router, "fallback_models", None) or []
+                    max_tries = max(2, 1 + len(fb_list))
+
+                for _attempt in range(max_tries):
+                    if _attempt > 0 and self.quota_manager is not None and hasattr(self.quota_manager, "select_model"):
+                        try:
+                            chosen_model, chosen_effort = self.quota_manager.select_model("proactive")
+                        except Exception:
+                            break
+                    if chosen_model is not None:
+                        if chosen_model in tried_models and len(tried_models) >= 1:
+                            break
+                        tried_models.add(chosen_model)
                     try:
-                        if chosen_model is not None:
-                            resp = await self.provider.generate_response(
-                                prompt=prompt,
-                                model=chosen_model,
-                                effort=chosen_effort,
-                                tool_profile="chat",
-                            )
-                        else:
-                            resp = await self.provider.generate_response(
-                                prompt=prompt,
-                                tool_profile="chat",
-                            )
-                    except TypeError:
                         try:
-                            resp = await self.provider.generate_response(
-                                prompt=prompt,
-                                tool_profile="chat",
-                            )
+                            if chosen_model is not None:
+                                resp = await self.provider.generate_response(
+                                    prompt=prompt,
+                                    model=chosen_model,
+                                    effort=chosen_effort,
+                                    tool_profile="chat",
+                                )
+                            else:
+                                resp = await self.provider.generate_response(
+                                    prompt=prompt,
+                                    tool_profile="chat",
+                                )
                         except TypeError:
-                            resp = await self.provider.generate_response(prompt=prompt)
-                    usage = getattr(resp, "usage", None)
-                    if (
-                        usage is not None
-                        and self.quota_manager is not None
-                        and hasattr(self.quota_manager, "record_usage")
-                    ):
-                        try:
-                            model_name = getattr(resp, "model", None) or chosen_model or "unknown"
-                            rec = self.quota_manager.record_usage(
-                                usage,
-                                model=model_name,
-                                source="proactive",
+                            try:
+                                resp = await self.provider.generate_response(
+                                    prompt=prompt,
+                                    tool_profile="chat",
+                                )
+                            except TypeError:
+                                resp = await self.provider.generate_response(prompt=prompt)
+                        usage = getattr(resp, "usage", None)
+                        if (
+                            usage is not None
+                            and self.quota_manager is not None
+                            and hasattr(self.quota_manager, "record_usage")
+                        ):
+                            try:
+                                model_name = getattr(resp, "model", None) or chosen_model or "unknown"
+                                rec = self.quota_manager.record_usage(
+                                    usage,
+                                    model=model_name,
+                                    source="proactive",
+                                )
+                                if inspect.isawaitable(rec):
+                                    await rec
+                            except Exception as rec_exc:
+                                logger.debug("Failed to record proactive banter usage: %s", rec_exc)
+                        if hasattr(resp, "text"):
+                            return resp.text.strip()
+                        if isinstance(resp, str):
+                            return resp.strip()
+                        break
+                    except Exception as e:
+                        verdict = getattr(e, "verdict", None) or classify_error(e)
+                        if (
+                            chosen_model is not None
+                            and self.quota_manager is not None
+                            and hasattr(self.quota_manager, "record_rate_limit")
+                            and hasattr(self.quota_manager, "select_model")
+                            and verdict.category in (ErrorCategory.RATE_LIMIT, ErrorCategory.MODEL_NOT_FOUND)
+                        ):
+                            self.quota_manager.record_rate_limit(
+                                chosen_model,
+                                retry_after=extract_retry_after(e),
+                                bucket_wide=False,
+                                reason=str(e),
                             )
-                            if inspect.isawaitable(rec):
-                                await rec
-                        except Exception as rec_exc:
-                            logger.debug("Failed to record proactive banter usage: %s", rec_exc)
-                    if hasattr(resp, "text"):
-                        return resp.text.strip()
-                    if isinstance(resp, str):
-                        return resp.strip()
-            except Exception as e:
-                logger.error("Provider error in banter generator: %s", e)
+                            next_model, _ = self.quota_manager.select_model("proactive")
+                            if next_model and next_model not in tried_models:
+                                logger.warning(
+                                    "Banter model %s failed (%s); falling back to %s",
+                                    chosen_model,
+                                    verdict.category.value,
+                                    next_model,
+                                )
+                                continue
+                        logger.error("Provider error in banter generator: %s", e)
+                        break
 
         # Fallback contextual generator
         if trigger_type == "silence_breaker":

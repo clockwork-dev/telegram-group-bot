@@ -1428,7 +1428,8 @@ async def test_prod_t3_16_f9_economy_mode_plus_f4_heuristics_mention_still_works
         )
         await orch.handle_incoming_message(mention)
         assert len(provider_calls) == 1
-        assert "flash" in (provider_calls[0].get("model") or "").lower()
+        assert provider_calls[0].get("model") == "gemini-4-hydrogen"
+        assert provider_calls[0].get("effort") == "low"
     finally:
         await orch.stop()
 

@@ -309,29 +309,30 @@ class ModelRouterConfig(BaseModel):
     """Role-based model selection and cross-bucket fallback chain."""
 
     group: ModelRoleConfig = Field(
-        default_factory=lambda: ModelRoleConfig(model="gemini-3.8-flash", effort="low")
+        default_factory=lambda: ModelRoleConfig(model="gemini-4-hydrogen", effort="low")
     )
     proactive: ModelRoleConfig = Field(
-        default_factory=lambda: ModelRoleConfig(model="gemini-3.8-flash", effort="low")
+        default_factory=lambda: ModelRoleConfig(model="gemini-4-hydrogen", effort="low")
     )
     compaction: ModelRoleConfig = Field(
-        default_factory=lambda: ModelRoleConfig(model="gemini-3.8-flash", effort="low")
+        default_factory=lambda: ModelRoleConfig(model="gemini-4-hydrogen", effort="low")
     )
     dm_admin: ModelRoleConfig = Field(
-        default_factory=lambda: ModelRoleConfig(model="gemini-4-hydrogen", effort="medium")
+        default_factory=lambda: ModelRoleConfig(model="gemini-4-neon", effort="medium")
     )
     self_edit_judge: ModelRoleConfig = Field(
-        default_factory=lambda: ModelRoleConfig(model="gemini-4-hydrogen", effort="high")
+        default_factory=lambda: ModelRoleConfig(model="gemini-4-neon", effort="high")
     )
     self_edit: ModelRoleConfig = Field(
         default_factory=lambda: ModelRoleConfig(model="claude-sonnet-5-5", effort="high")
     )
     fallback_models: List[ModelRoleConfig] = Field(
         default_factory=lambda: [
-            ModelRoleConfig(model="gemini-3.8-flash", effort="low"),
             ModelRoleConfig(model="gemini-4-hydrogen", effort="low"),
+            ModelRoleConfig(model="gemini-4-neon", effort="low"),
+            ModelRoleConfig(model="gemini-4-carbon", effort="low"),
             ModelRoleConfig(model="claude-sonnet-5-5", effort="medium"),
-            ModelRoleConfig(model="gpt-oss-120b-medium", effort=None),
+            ModelRoleConfig(model="claude-opus-5-5", effort="low"),
         ]
     )
 
@@ -359,8 +360,8 @@ class QuotaConfig(BaseModel):
         return data
     buckets: Dict[str, List[str]] = Field(
         default_factory=lambda: {
-            "gemini_models": ["gemini-3.8-flash", "gemini-4-hydrogen"],
-            "claude_gpt": ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-oss-120b"],
+            "gemini_models": ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"],
+            "claude_gpt": ["claude-sonnet-5-5", "claude-opus-5-5"],
             "gemini_argon": ["gemini-4-argon", "gemini-pro-orchestrator"],
         }
     )

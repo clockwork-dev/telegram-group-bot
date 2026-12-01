@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
+from bot.antigravity.errors import ErrorCategory, classify_error, extract_retry_after
 from bot.memory.db import ChatMessage
 
 logger = logging.getLogger(__name__)
@@ -533,44 +534,99 @@ class NewsDigestGenerator:
             else self.default_system_instructions
         )
 
-        try:
-            try:
-                if chosen_model is not None:
-                    resp = await self.provider.generate_response(
-                        prompt=prompt,
-                        system_instructions=resolved_sys,
-                        conversation_id=None,
-                        model=chosen_model,
-                        effort=chosen_effort,
-                        tool_profile="chat",
-                    )
-                else:
-                    resp = await self.provider.generate_response(
-                        prompt=prompt,
-                        system_instructions=resolved_sys,
-                        conversation_id=None,
-                        tool_profile="chat",
-                    )
-            except TypeError:
+        resp: Any = None
+        tried_models: set[str] = set()
+        max_tries = 1
+        if self.quota_manager is not None and hasattr(self.quota_manager, "model_router"):
+            fb_list = getattr(self.quota_manager.model_router, "fallback_models", None) or []
+            max_tries = max(2, 1 + len(fb_list))
+
+        for _attempt in range(max_tries):
+            if _attempt > 0 and self.quota_manager is not None and hasattr(self.quota_manager, "select_model"):
                 try:
-                    resp = await self.provider.generate_response(
-                        prompt=prompt,
-                        system_instructions=resolved_sys,
-                        conversation_id=None,
-                        tool_profile="chat",
-                    )
+                    chosen_model, chosen_effort = self.quota_manager.select_model("proactive")
+                except Exception:
+                    break
+            if chosen_model is not None:
+                if chosen_model in tried_models and len(tried_models) >= 1:
+                    break
+                tried_models.add(chosen_model)
+
+            try:
+                try:
+                    if chosen_model is not None:
+                        resp = await self.provider.generate_response(
+                            prompt=prompt,
+                            system_instructions=resolved_sys,
+                            conversation_id=None,
+                            model=chosen_model,
+                            effort=chosen_effort,
+                            tool_profile="chat",
+                        )
+                    else:
+                        resp = await self.provider.generate_response(
+                            prompt=prompt,
+                            system_instructions=resolved_sys,
+                            conversation_id=None,
+                            tool_profile="chat",
+                        )
                 except TypeError:
-                    resp = await self.provider.generate_response(
-                        prompt=prompt,
-                        system_instructions=resolved_sys,
-                        conversation_id=None,
+                    try:
+                        resp = await self.provider.generate_response(
+                            prompt=prompt,
+                            system_instructions=resolved_sys,
+                            conversation_id=None,
+                            tool_profile="chat",
+                        )
+                    except TypeError:
+                        resp = await self.provider.generate_response(
+                            prompt=prompt,
+                            system_instructions=resolved_sys,
+                            conversation_id=None,
+                        )
+                break
+            except Exception as exc:
+                verdict = getattr(exc, "verdict", None) or classify_error(exc)
+                if (
+                    chosen_model is not None
+                    and self.quota_manager is not None
+                    and hasattr(self.quota_manager, "record_rate_limit")
+                    and hasattr(self.quota_manager, "select_model")
+                    and verdict.category in (ErrorCategory.RATE_LIMIT, ErrorCategory.MODEL_NOT_FOUND)
+                ):
+                    self.quota_manager.record_rate_limit(
+                        chosen_model,
+                        retry_after=extract_retry_after(exc),
+                        bucket_wide=False,
+                        reason=str(exc),
                     )
-        except Exception as exc:
-            logger.warning(
-                "Provider error generating news digest for slot '%s': %s",
-                effective_label,
-                exc,
-            )
+                    next_model, _ = self.quota_manager.select_model("proactive")
+                    if next_model and next_model not in tried_models:
+                        logger.warning(
+                            "Digest model %s failed (%s); falling back to %s",
+                            chosen_model,
+                            verdict.category.value,
+                            next_model,
+                        )
+                        continue
+                logger.warning(
+                    "Provider error generating news digest for slot '%s': %s",
+                    effective_label,
+                    exc,
+                )
+                if fallback_on_error:
+                    return self.build_fallback_digest(
+                        slot_name=slot_name,
+                        slot_label=slot_label,
+                        timezone=timezone,
+                        now_dt=now_dt,
+                        topics=topics,
+                        forbidden_topics=forbidden_topics,
+                        sensitive_topics=sensitive_topics,
+                    )
+                return None
+
+        if resp is None:
             if fallback_on_error:
                 return self.build_fallback_digest(
                     slot_name=slot_name,

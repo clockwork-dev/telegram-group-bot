@@ -455,7 +455,7 @@ def classify_error(error: Exception | str, status_code: int | None = None) -> Er
             message=str(error),
         )
 
-    # 5. Model not found
+    # 5. Model not found / invalid model or effort selection
     if status_code == 404 or re.search(r"not_found|\b404\b", msg) or any(
         p in msg
         for p in (
@@ -463,6 +463,10 @@ def classify_error(error: Exception | str, status_code: int | None = None) -> Er
             "unknown model",
             "unsupported model",
             "model_not_found",
+            "invalid model selection",
+            "not recognized as a known model",
+            "failed to resolve model flag",
+            "--effort is not supported for model",
         )
     ):
         return ErrorVerdict(

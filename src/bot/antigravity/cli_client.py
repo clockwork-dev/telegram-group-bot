@@ -1732,6 +1732,7 @@ class AntigravityCLIClient:
         log_offsets = _snapshot_log_offsets(pre_spawn_gemini_dir)
 
         sandbox_cwd: Path | None = None
+        retry_without_effort = False
         try:
             if needs_sandbox:
                 sandbox_cwd = _create_chat_sandbox_cwd(resolved_allowed)
@@ -1860,12 +1861,15 @@ class AntigravityCLIClient:
                     exc = TimeoutError(
                         f"Antigravity CLI turn timed out after {effective_timeout:.1f}s"
                     )
-                verdict = classify_error(exc)
-                if verdict.category == ErrorCategory.RATE_LIMIT:
-                    raise AntigravityRateLimitError(str(exc), verdict=verdict) from exc
-                if verdict.category == ErrorCategory.BILLING:
-                    raise AntigravityBillingError(str(exc), verdict=verdict) from exc
-                raise AntigravityError(str(exc), verdict=verdict) from exc
+                if resolved_effort and "--effort is not supported for model" in str(exc).lower():
+                    retry_without_effort = True
+                else:
+                    verdict = classify_error(exc)
+                    if verdict.category == ErrorCategory.RATE_LIMIT:
+                        raise AntigravityRateLimitError(str(exc), verdict=verdict) from exc
+                    if verdict.category == ErrorCategory.BILLING:
+                        raise AntigravityBillingError(str(exc), verdict=verdict) from exc
+                    raise AntigravityError(str(exc), verdict=verdict) from exc
             finally:
                 if deadline_timer is not None:
                     try:
@@ -1882,17 +1886,39 @@ class AntigravityCLIClient:
                     self._unregister_active_conversation(cid)
                 self._maybe_schedule_session_cleanup(active_conversation_id=extracted_conv_id)
 
-            return ProviderResponse(
-                text="".join(text_parts),
-                thinking="".join(thinking_parts) or None,
-                conversation_id=extracted_conv_id,
-                finish_reason=finish_reason,
-                usage=usage,
-                model=resolved_model,
-            )
+            if not retry_without_effort:
+                return ProviderResponse(
+                    text="".join(text_parts),
+                    thinking="".join(thinking_parts) or None,
+                    conversation_id=extracted_conv_id,
+                    finish_reason=finish_reason,
+                    usage=usage,
+                    model=resolved_model,
+                )
         finally:
             if sandbox_cwd is not None:
                 shutil.rmtree(sandbox_cwd, ignore_errors=True)
+
+        logger.info(
+            "Model %s rejected --effort %s; retrying once without --effort flag.",
+            resolved_model,
+            resolved_effort,
+        )
+        return self._sync_execute_turn(
+            prompt=prompt,
+            system_instructions=system_instructions,
+            conversation_id=conversation_id,
+            model=resolved_model,
+            effort="",
+            media_attachments=media_attachments,
+            tool_profile=tool_profile,
+            mode=mode,
+            cwd=cwd,
+            add_dirs=add_dirs,
+            image_payloads=image_payloads,
+            timeout_seconds=timeout_seconds,
+            allowed_tools=allowed_tools,
+        )
 
     def _sync_execute_image_turn(
         self,

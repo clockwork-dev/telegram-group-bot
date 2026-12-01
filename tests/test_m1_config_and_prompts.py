@@ -41,10 +41,11 @@ def test_config_models_defaults_and_backward_compatibility():
     assert isinstance(legacy.models, ModelRouterConfig)
     assert isinstance(legacy.quota, QuotaConfig)
     assert isinstance(legacy.self_evolution, SelfEvolutionConfig)
-    assert legacy.models.group.model == "gemini-3.8-flash"
+    assert legacy.models.group.model == "gemini-4-hydrogen"
+    assert legacy.models.dm_admin.model == "gemini-4-neon"
     assert legacy.models.self_edit.model == "claude-sonnet-5-5"
     assert any(
-        m.model == "gpt-oss-120b-medium" and m.effort is None
+        m.model == "claude-opus-5-5" and m.effort == "low"
         for m in legacy.models.fallback_models
     )
 

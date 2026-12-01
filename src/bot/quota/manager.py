@@ -389,7 +389,7 @@ class QuotaBudgetManager:
 
         candidates: List[Tuple[str, str]] = []
         if self.is_economy_mode() and role in ("group", "proactive", "compaction"):
-            candidates.append(("gemini-3.8-flash", "low"))
+            candidates.append(("gemini-4-hydrogen", "low"))
 
         p_model, p_effort = self._split_model_effort(primary_cfg.model, primary_cfg.effort)
         if preserve_high:
@@ -419,7 +419,7 @@ class QuotaBudgetManager:
         # All candidates cooled down: return primary (or safe default) cleanly
         if ordered:
             return ordered[0]
-        return "gemini-3.8-flash", ("high" if preserve_high else "low")
+        return "gemini-4-hydrogen", ("high" if preserve_high else "low")
 
     def parse_quota_output(self, tsv_text: str) -> List[Dict[str, Any]]:
         """Parse TSV lines produced by `agy -p /quota`."""

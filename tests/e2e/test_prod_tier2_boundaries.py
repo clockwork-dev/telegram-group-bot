@@ -1170,7 +1170,7 @@ async def test_prod_b8_03_not_found_404_marks_bad_model_unavailable_without_cool
         qm = _make_quota_manager(store)
         qm.record_rate_limit("gemini-4-hydrogen", retry_after=300.0, bucket_wide=False, reason="NOT_FOUND 404")
         grp_m, _ = qm.select_model("group")
-        assert grp_m == "gemini-3.8-flash"
+        assert grp_m == "gemini-4-neon"
     finally:
         await store.close()
 
